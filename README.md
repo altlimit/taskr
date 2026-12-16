@@ -5,6 +5,7 @@ A terminal-native task runner that reads your existing `.vscode/tasks.json` and 
 ## Features
 
 - **Concurrent execution** — each task runs in its own goroutine
+- **VS Code task semantics** — `dependsOn` ordering, `dependsOrder`, background readiness via `endsPattern`, and VS Code's shell selection and quoting
 - **Colored labeled logs** — unified log stream with auto-assigned colors per task
 - **Task switching** — filter to a single task's logs or view all interleaved
 - **Search** — live-filter log lines with `/`
@@ -117,6 +118,51 @@ Override watch behavior using `TASKR_*` env vars in your tasks.json (VSCode won'
 | `TASKR_WATCH` | Force `"true"` or `"false"`, overrides auto-detection |
 | `TASKR_WATCH_EXTENSIONS` | Comma-separated file extensions to watch |
 | `TASKR_WATCH_PATHS` | Comma-separated relative paths to watch |
+
+## Task Ordering (`dependsOn`)
+
+taskr starts tasks in the same order VS Code does:
+
+- A task starts only after all of its `dependsOn` tasks are ready. With `"dependsOrder": "parallel"` (the default) the dependencies run side by side; with `"dependsOrder": "sequence"` each one starts after the previous one is ready.
+- A normal task is ready when it exits successfully. If it fails, the tasks that depend on it are **blocked** and do not start. Fix the problem and restart the failed task (`r`, or let the file watcher restart it); once it succeeds, the blocked tasks start.
+- A background task (`"isBackground": true`) is ready when a line of its output matches its problem matcher's `background.endsPattern`, or, without one, as soon as it starts. `$tsc-watch` is recognised by name.
+- A task shared by several dependents runs once. Dependency cycles are reported as errors.
+
+```json
+{
+  "label": "api",
+  "command": "go run ./cmd/api",
+  "isBackground": true,
+  "problemMatcher": {
+    "pattern": { "regexp": "^$" },
+    "background": { "beginsPattern": "^starting", "endsPattern": "listening on :8080" }
+  }
+},
+{
+  "label": "e2e",
+  "command": "npm run e2e",
+  "dependsOn": ["api"]
+}
+```
+
+A long-running task that others depend on needs `"isBackground": true`. Otherwise its dependents wait for it to exit, as they would in VS Code.
+
+## Shell
+
+Shell tasks (`"type": "shell"`, the default) run in the shell VS Code would use:
+
+1. The task's `options.shell`, then the top-level `options.shell` (a `windows` / `linux` / `osx` block can set either).
+2. Otherwise PowerShell on Windows (`pwsh` if installed, else `powershell.exe`) and `$SHELL` elsewhere.
+
+`windows`, `linux` and `osx` blocks can also override `command`, `args` and `options`. When `args` are given, each one is quoted for that shell (an arg can be `{ "value": "...", "quoting": "escape" | "strong" | "weak" }`); a `command` without `args` is passed to the shell as written.
+
+```json
+"options": {
+  "shell": { "executable": "cmd.exe", "args": ["/d", "/c"] }
+}
+```
+
+Unlike VS Code, `options.shell.executable` without `args` still works: taskr adds the shell's usual args (`-c`, `-Command`, `/d /s /c`). taskr does not read VS Code's `terminal.integrated.*` settings. To change the shell, set `options.shell` in tasks.json.
 
 ## Docker Compose Support
 

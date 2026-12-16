@@ -50,3 +50,12 @@ func killProcessGroup(cmd *exec.Cmd) error {
 		fmt.Sprintf("%d", cmd.Process.Pid))
 	return kill.Run()
 }
+
+// setRawCmdLine makes Windows pass line to the process verbatim instead of
+// building it from cmd.Args. Call after setProcGroup.
+func setRawCmdLine(cmd *exec.Cmd, line string) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CmdLine = line
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/altlimit/taskr/config"
@@ -15,27 +16,130 @@ import (
 // --- Raw JSON schema types matching VSCode tasks.json ---
 
 type rawTasksFile struct {
-	Version string      `json:"version"`
-	Tasks   []rawTask   `json:"tasks"`
-	Options *rawOptions `json:"options,omitempty"`
+	Version string       `json:"version"`
+	Tasks   []rawTask    `json:"tasks"`
+	Options *rawOptions  `json:"options,omitempty"`
+	Windows *rawPlatform `json:"windows,omitempty"`
+	Linux   *rawPlatform `json:"linux,omitempty"`
+	Osx     *rawPlatform `json:"osx,omitempty"`
 }
 
 type rawTask struct {
-	Label        string            `json:"label"`
-	Type         string            `json:"type"`
-	Command      string            `json:"command"`
-	Args         []string          `json:"args,omitempty"`
-	DependsOn    jsonStringOrArray `json:"dependsOn,omitempty"`
-	DependsOrder string            `json:"dependsOrder,omitempty"`
-	IsBackground bool              `json:"isBackground,omitempty"`
-	Group        json.RawMessage   `json:"group,omitempty"`
-	Options      *rawOptions       `json:"options,omitempty"`
-	// Windows/linux/osx overrides (future)
+	Label          string             `json:"label"`
+	Type           string             `json:"type"`
+	Command        *rawCommandString  `json:"command,omitempty"`
+	Args           []rawCommandString `json:"args,omitempty"`
+	DependsOn      jsonStringOrArray  `json:"dependsOn,omitempty"`
+	DependsOrder   string             `json:"dependsOrder,omitempty"`
+	IsBackground   bool               `json:"isBackground,omitempty"`
+	Group          json.RawMessage    `json:"group,omitempty"`
+	Options        *rawOptions        `json:"options,omitempty"`
+	ProblemMatcher json.RawMessage    `json:"problemMatcher,omitempty"`
+	Windows        *rawPlatform       `json:"windows,omitempty"`
+	Linux          *rawPlatform       `json:"linux,omitempty"`
+	Osx            *rawPlatform       `json:"osx,omitempty"`
+}
+
+// rawPlatform holds the properties VS Code lets a "windows" / "linux" / "osx"
+// block override, at task level or top level.
+type rawPlatform struct {
+	Command        *rawCommandString  `json:"command,omitempty"`
+	Args           []rawCommandString `json:"args,omitempty"`
+	Options        *rawOptions        `json:"options,omitempty"`
+	ProblemMatcher json.RawMessage    `json:"problemMatcher,omitempty"`
 }
 
 type rawOptions struct {
-	Cwd string            `json:"cwd,omitempty"`
-	Env map[string]string `json:"env,omitempty"`
+	Cwd   string            `json:"cwd,omitempty"`
+	Env   map[string]string `json:"env,omitempty"`
+	Shell *rawShell         `json:"shell,omitempty"`
+}
+
+type rawShell struct {
+	Executable string   `json:"executable,omitempty"`
+	Args       []string `json:"args,omitempty"`
+}
+
+// rawCommandString is a command or arg: either a plain string or
+// {"value": string | string[], "quoting": "escape" | "strong" | "weak"}.
+type rawCommandString struct {
+	Value   string
+	Quoting string
+}
+
+func (c *rawCommandString) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*c = rawCommandString{Value: s}
+		return nil
+	}
+	var obj struct {
+		Value   json.RawMessage `json:"value"`
+		Quoting string          `json:"quoting"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return fmt.Errorf("command/arg must be a string or {value, quoting}: %w", err)
+	}
+	var v string
+	if err := json.Unmarshal(obj.Value, &v); err != nil {
+		// VS Code also allows an array of strings, joined with spaces.
+		var parts []string
+		if err := json.Unmarshal(obj.Value, &parts); err != nil {
+			return fmt.Errorf("command/arg value must be a string or string array: %w", err)
+		}
+		v = strings.Join(parts, " ")
+	}
+	*c = rawCommandString{Value: v, Quoting: obj.Quoting}
+	return nil
+}
+
+// currentOS selects which platform block ("windows", "linux", "osx") applies.
+// A variable so tests can exercise other platforms.
+var currentOS = runtime.GOOS
+
+func (f *rawTasksFile) platform() *rawPlatform {
+	return pickPlatform(f.Windows, f.Linux, f.Osx)
+}
+
+func (t *rawTask) platform() *rawPlatform {
+	return pickPlatform(t.Windows, t.Linux, t.Osx)
+}
+
+func pickPlatform(windows, linux, osx *rawPlatform) *rawPlatform {
+	switch currentOS {
+	case "windows":
+		return windows
+	case "darwin":
+		return osx
+	default:
+		return linux
+	}
+}
+
+// mergeOptions layers override on top of base, the way VS Code merges a
+// platform block's options over the general ones: cwd and shell replace,
+// env merges key by key.
+func mergeOptions(base, override *rawOptions) *rawOptions {
+	if override == nil {
+		return base
+	}
+	if base == nil {
+		return override
+	}
+	merged := &rawOptions{Cwd: base.Cwd, Shell: base.Shell, Env: map[string]string{}}
+	for k, v := range base.Env {
+		merged.Env[k] = v
+	}
+	for k, v := range override.Env {
+		merged.Env[k] = v
+	}
+	if override.Cwd != "" {
+		merged.Cwd = override.Cwd
+	}
+	if override.Shell != nil {
+		merged.Shell = override.Shell
+	}
+	return merged
 }
 
 // jsonStringOrArray handles dependsOn being either a string or []string.
@@ -256,29 +360,54 @@ func Parse(tasksPath string, workspaceRoot string) ([]config.TaskConfig, error) 
 		return nil, fmt.Errorf("parsing tasks.json: %w", err)
 	}
 
-	// Global env/cwd from top-level options
+	// Global env/cwd/shell from top-level options, with the top-level
+	// platform block ("windows": {"options": ...}) layered on top.
+	globalOpts := raw.Options
+	if p := raw.platform(); p != nil {
+		globalOpts = mergeOptions(globalOpts, p.Options)
+	}
 	globalEnv := map[string]string{}
 	globalCwd := ""
-	if raw.Options != nil {
-		for k, v := range raw.Options.Env {
+	var globalShell *rawShell
+	if globalOpts != nil {
+		for k, v := range globalOpts.Env {
 			globalEnv[k] = resolveVariables(v, workspaceRoot)
 		}
-		if raw.Options.Cwd != "" {
-			globalCwd = resolveVariables(raw.Options.Cwd, workspaceRoot)
+		if globalOpts.Cwd != "" {
+			globalCwd = resolveVariables(globalOpts.Cwd, workspaceRoot)
 		}
+		globalShell = globalOpts.Shell
 	}
 
 	var configs []config.TaskConfig
 
 	for _, rt := range raw.Tasks {
+		// Apply the task's platform block for this OS: command, args and
+		// problemMatcher replace; options merge.
+		if p := rt.platform(); p != nil {
+			if p.Command != nil {
+				rt.Command = p.Command
+			}
+			if p.Args != nil {
+				rt.Args = p.Args
+			}
+			if p.ProblemMatcher != nil {
+				rt.ProblemMatcher = p.ProblemMatcher
+			}
+			rt.Options = mergeOptions(rt.Options, p.Options)
+		}
+
 		tc := config.TaskConfig{
 			Label:        rt.Label,
 			Type:         rt.Type,
-			Command:      resolveVariables(rt.Command, workspaceRoot),
 			Args:         make([]string, len(rt.Args)),
 			DependsOn:    []string(rt.DependsOn),
 			DependsOrder: rt.DependsOrder,
 			IsBackground: rt.IsBackground,
+		}
+		if rt.Command != nil {
+			tc.Command = resolveVariables(rt.Command.Value, workspaceRoot)
+			tc.CommandQuoting = rt.Command.Quoting
 		}
 
 		if tc.DependsOrder == "" {
@@ -290,7 +419,32 @@ func Parse(tasksPath string, workspaceRoot string) ([]config.TaskConfig, error) 
 
 		// Resolve args
 		for i, a := range rt.Args {
-			tc.Args[i] = resolveVariables(a, workspaceRoot)
+			tc.Args[i] = resolveVariables(a.Value, workspaceRoot)
+			if a.Quoting != "" {
+				if tc.ArgQuoting == nil {
+					tc.ArgQuoting = make([]string, len(rt.Args))
+				}
+				tc.ArgQuoting[i] = a.Quoting
+			}
+		}
+
+		// Resolve shell: task options.shell wins over the global one.
+		shell := globalShell
+		if rt.Options != nil && rt.Options.Shell != nil {
+			shell = rt.Options.Shell
+		}
+		if shell != nil {
+			tc.Shell.Executable = resolveVariables(shell.Executable, workspaceRoot)
+			if shell.Args != nil {
+				tc.Shell.Args = make([]string, len(shell.Args))
+				for i, a := range shell.Args {
+					tc.Shell.Args[i] = resolveVariables(a, workspaceRoot)
+				}
+			}
+		}
+
+		if tc.IsBackground {
+			tc.EndsPattern = endsPatternFrom(rt.ProblemMatcher)
 		}
 
 		// Resolve group
@@ -419,40 +573,61 @@ func ResolveDependencies(label string, allTasks []config.TaskConfig) ([]config.T
 }
 
 // ResolveMultipleDependencies takes multiple selected task labels, resolves all
-// their dependsOn chains, and returns a merged, deduplicated list in dependency order.
+// their dependsOn chains, and returns a merged, deduplicated list in dependency
+// order. Compound tasks (dependsOn but no command) are kept: the runner needs
+// them to honour their dependsOrder and to gate tasks that depend on them.
+// A dependency cycle is an error, as it is in VS Code.
 func ResolveMultipleDependencies(labels []string, allTasks []config.TaskConfig) ([]config.TaskConfig, error) {
 	taskMap := map[string]config.TaskConfig{}
 	for _, t := range allTasks {
 		taskMap[t.Label] = t
 	}
 
-	visited := map[string]bool{}
+	const (
+		unvisited = iota
+		visiting
+		done
+	)
+	state := map[string]int{}
+	var path []string
 	var result []config.TaskConfig
 
 	var resolve func(l string) error
 	resolve = func(l string) error {
-		if visited[l] {
+		switch state[l] {
+		case done:
 			return nil
+		case visiting:
+			cycle := append([]string{}, path...)
+			for i, p := range cycle {
+				if p == l {
+					cycle = cycle[i:]
+					break
+				}
+			}
+			cycle = append(cycle, l)
+			return fmt.Errorf("dependency cycle: %s", strings.Join(cycle, " -> "))
 		}
-		visited[l] = true
 
 		t, ok := taskMap[l]
 		if !ok {
+			if len(path) > 0 {
+				return fmt.Errorf("task %q (dependency of %q) not found", l, path[len(path)-1])
+			}
 			return fmt.Errorf("task %q not found", l)
 		}
 
-		// Resolve dependencies first
+		state[l] = visiting
+		path = append(path, l)
 		for _, dep := range t.DependsOn {
 			if err := resolve(dep); err != nil {
 				return err
 			}
 		}
+		path = path[:len(path)-1]
+		state[l] = done
 
-		// Skip compound tasks with empty commands (they're just grouping)
-		if t.Command != "" || len(t.DependsOn) == 0 {
-			result = append(result, t)
-		}
-
+		result = append(result, t)
 		return nil
 	}
 

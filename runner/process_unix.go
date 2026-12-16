@@ -32,3 +32,6 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	}
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
+
+// setRawCmdLine is Windows-only; other platforms always pass argv.
+func setRawCmdLine(cmd *exec.Cmd, line string) {}

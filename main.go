@@ -120,6 +120,9 @@ func main() {
 	w := watcher.New(*debounce)
 	go func() {
 		for _, tc := range tasksToRun {
+			if tc.IsCompound() {
+				continue // runs nothing, so nothing to restart
+			}
 			if err := w.Watch(tc, workspaceRoot, func(label string) {
 				r.RestartTask(label)
 				if p := tuiProgram.Load(); p != nil {

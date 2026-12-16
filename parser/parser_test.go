@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/altlimit/taskr/config"
@@ -626,13 +627,11 @@ func TestResolveDependencies_ChainedDeps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Empty-command compound task "all" is skipped, only concrete deps returned
+	// The compound task is kept (the runner needs it for ordering), after
+	// its dependencies.
 	labels := labelList(result)
-	if len(labels) != 2 {
-		t.Fatalf("expected 2 tasks (compound skipped), got %d: %v", len(labels), labels)
-	}
-	if indexOf(labels, "compile") == -1 || indexOf(labels, "lint") == -1 {
-		t.Errorf("expected [compile, lint], got %v", labels)
+	if strings.Join(labels, ",") != "compile,lint,all" {
+		t.Fatalf("expected [compile lint all], got %v", labels)
 	}
 }
 
@@ -864,18 +863,17 @@ func TestParse_FullIntegration(t *testing.T) {
 		t.Errorf("dev.DependsOrder = %q, want parallel", dev.DependsOrder)
 	}
 
-	// Test ResolveDependencies on the compound task ("dev" has empty command, gets skipped)
+	// Test ResolveDependencies on the compound task: deps first, then "dev"
 	resolved, err := ResolveDependencies("dev", configs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resolvedLabels := labelList(resolved)
-	if len(resolvedLabels) != 2 {
-		t.Errorf("resolved %v, expected 2 tasks (compound 'dev' skipped)", resolvedLabels)
+	if strings.Join(resolvedLabels, ",") != "api,web,dev" {
+		t.Errorf("resolved %v, expected [api web dev]", resolvedLabels)
 	}
-	// Should contain api and web
-	if indexOf(resolvedLabels, "api") == -1 || indexOf(resolvedLabels, "web") == -1 {
-		t.Errorf("expected [api, web], got %v", resolvedLabels)
+	if !resolved[2].IsCompound() {
+		t.Error("dev should be a compound task")
 	}
 }
 

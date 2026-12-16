@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -31,10 +30,19 @@ type Runner struct {
 	hiddenTasks map[string]bool // per-task log visibility toggle
 	logCh       chan config.LogLine
 	urlCh       chan CapturedURL
-	urlReady    chan string // signals task label when first URL is captured
 	mu          sync.Mutex
 	ctx         context.Context
 	cancelAll   context.CancelFunc
+
+	// depMu guards the dependency-scheduling fields of every managedTask;
+	// depChanged is closed (and replaced) whenever one of them changes.
+	depMu      sync.Mutex
+	depChanged chan struct{}
+
+	// chMu guards closing logCh/urlCh against late sends from task
+	// goroutines, which would otherwise panic after Shutdown.
+	chMu     sync.RWMutex
+	chClosed bool
 }
 
 type managedTask struct {
@@ -46,6 +54,18 @@ type managedTask struct {
 	logFollowCancel context.CancelFunc // cancel for log follow context
 	logFollowDone   chan struct{}      // closed when the log follow waiter exits
 	mu              sync.Mutex
+
+	// Dependency scheduling, guarded by Runner.depMu (see deps.go).
+	outcome      depOutcome     // what dependents see
+	blocked      bool           // waiting on a dependency that failed
+	scheduled    bool           // a schedule goroutine owns starting it
+	schedGen     int            // bumped to abandon a pending schedule
+	launched     bool           // started at least once since (re)scheduling
+	stoppedEarly bool           // stopped by the user before it started
+	runID        int            // bumped on every start
+	urlSeen      bool           // printed a URL during the current run
+	staggerAfter string         // dev server to wait for before starting
+	endsRe       *regexp.Regexp // background readiness pattern
 }
 
 // New creates a new Runner with the given task configs.
@@ -56,9 +76,9 @@ func New(configs []config.TaskConfig) *Runner {
 		hiddenTasks: make(map[string]bool),
 		logCh:       make(chan config.LogLine, 1000),
 		urlCh:       make(chan CapturedURL, 100),
-		urlReady:    make(chan string, 10),
 		ctx:         ctx,
 		cancelAll:   cancel,
+		depChanged:  make(chan struct{}),
 	}
 	for _, c := range configs {
 		mt := &managedTask{
@@ -68,6 +88,7 @@ func New(configs []config.TaskConfig) *Runner {
 				Status: config.StatusPending,
 			},
 		}
+		mt.endsRe = r.compileEndsPattern(c)
 		r.tasks[c.Label] = mt
 		r.taskOrder = append(r.taskOrder, c.Label)
 		if c.HideLogs {
@@ -87,9 +108,19 @@ func (r *Runner) URLCh() <-chan CapturedURL {
 	return r.urlCh
 }
 
-// TaskOrder returns labels in their original order.
+// TaskOrder returns the labels of runnable tasks in their original order.
+// Compound tasks (dependsOn only, no command) are left out: they run nothing
+// and have no output of their own.
 func (r *Runner) TaskOrder() []string {
-	return r.taskOrder
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	labels := make([]string, 0, len(r.taskOrder))
+	for _, l := range r.taskOrder {
+		if mt := r.tasks[l]; mt != nil && !mt.config.IsCompound() {
+			labels = append(labels, l)
+		}
+	}
+	return labels
 }
 
 // GetStatus returns the status of a specific task.
@@ -115,102 +146,81 @@ func (r *Runner) ToggleHidden(label string) bool {
 	return r.hiddenTasks[label]
 }
 
-// StartAll launches all tasks.
-// Dev server tasks (builtin watch mode) are staggered — each waits for a URL
-// capture or a timeout before the next starts, preventing port conflicts.
+// StartAll schedules the root tasks (those no other task depends on); each
+// one requests its dependsOn tasks and starts once they are ready (see
+// schedule), so dependencies run in the order their dependents ask for them,
+// including dependsOrder "sequence". Dev server tasks (builtin watch mode) are also
+// staggered: each waits for the previous one to print a URL, or a timeout,
+// before starting, preventing port conflicts.
 func (r *Runner) StartAll() {
-	var devServers []string
-	var others []string
-
-	for _, label := range r.taskOrder {
-		mt := r.tasks[label]
-		if mt.config.WatchMode == config.WatchBuiltin {
-			devServers = append(devServers, label)
-		} else {
-			others = append(others, label)
-		}
-	}
-
-	// Start non-dev-server tasks immediately in parallel
-	for _, label := range others {
-		mt := r.tasks[label]
-		go r.startTask(mt)
-	}
-
-	// Stagger dev server tasks — wait for URL or timeout between each
-	if len(devServers) > 1 {
-		go func() {
-			for i, label := range devServers {
-				mt := r.tasks[label]
-				go r.startTask(mt)
-
-				// Don't wait after the last one
-				if i < len(devServers)-1 {
-					r.emitLog(label, "stdout", "[taskr] waiting for server ready before starting next...")
-					r.waitForURL(label, 15*time.Second)
-				}
-			}
-		}()
-	} else {
-		// 0 or 1 dev server, just start normally
-		for _, label := range devServers {
-			mt := r.tasks[label]
-			go r.startTask(mt)
-		}
-	}
-}
-
-// waitForURL blocks until a URL is captured for the given task label, or timeout.
-func (r *Runner) waitForURL(label string, timeout time.Duration) {
-	deadline := time.After(timeout)
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-deadline:
-			r.emitLog(label, "stdout", "[taskr] timeout waiting for server, starting next task...")
-			return
-		case <-ticker.C:
-			// Check if a URL has been captured for this task
-			r.mu.Lock()
-			mt := r.tasks[label]
-			status := mt.state.GetStatus()
-			r.mu.Unlock()
-
-			// If the task errored or stopped, don't wait
-			if status == config.StatusErrored || status == config.StatusStopped {
-				return
-			}
-		case url := <-r.urlReady:
-			if url == label {
-				r.emitLog(label, "stdout", "[taskr] server ready, starting next task...")
-				return
-			}
-			// URL for a different task, keep waiting
-		case <-r.ctx.Done():
-			return
-		}
-	}
-}
-
-// StartSequential runs tasks in order, waiting for each to finish.
-// Used when a compound task has dependsOrder: "sequence".
-func (r *Runner) StartSequential(labels []string) {
+	r.mu.Lock()
+	labels := append([]string(nil), r.taskOrder...)
+	var devServers []*managedTask
 	for _, label := range labels {
 		mt := r.tasks[label]
-		if mt == nil {
-			continue
-		}
-		r.startTask(mt)
-		// Wait for it to exit before starting next
-		mt.mu.Lock()
-		cmd := mt.cmd
-		mt.mu.Unlock()
-		if cmd != nil && cmd.Process != nil {
-			cmd.Wait()
+		if mt.config.WatchMode == config.WatchBuiltin && !mt.config.IsCompound() {
+			devServers = append(devServers, mt)
 		}
 	}
+	r.mu.Unlock()
+
+	r.depMu.Lock()
+	for i := 1; i < len(devServers); i++ {
+		devServers[i].staggerAfter = devServers[i-1].config.Label
+	}
+	r.depMu.Unlock()
+
+	for _, label := range r.rootLabels(labels) {
+		r.request(label)
+	}
+}
+
+// rootLabels returns the labels, in order, that no loaded task depends on.
+func (r *Runner) rootLabels(labels []string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	isDep := map[string]bool{}
+	for _, mt := range r.tasks {
+		for _, d := range mt.config.DependsOn {
+			isDep[d] = true
+		}
+	}
+	var roots []string
+	for _, l := range labels {
+		if !isDep[l] {
+			roots = append(roots, l)
+		}
+	}
+	return roots
+}
+
+// needsRequest reports whether a task added by a reload must be requested
+// directly: it is a root, or every task that depends on it has already
+// started and so will not ask for it. Dependents still waiting were
+// rescheduled with their new dependsOn and request it themselves.
+func (r *Runner) needsRequest(label string) bool {
+	r.mu.Lock()
+	var dependents []*managedTask
+	for _, mt := range r.tasks {
+		for _, d := range mt.config.DependsOn {
+			if d == label {
+				dependents = append(dependents, mt)
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+	if len(dependents) == 0 {
+		return true
+	}
+	r.depMu.Lock()
+	defer r.depMu.Unlock()
+	for _, mt := range dependents {
+		if !mt.launched {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Runner) startTask(mt *managedTask) {
@@ -226,17 +236,15 @@ func (r *Runner) startTask(mt *managedTask) {
 
 	var cmd *exec.Cmd
 
+	runID := r.beginRun(mt)
+
+	var rawCmdLine string
 	if mt.config.Type == "shell" {
-		// Shell task: run through the system shell
-		fullCmd := mt.config.Command
-		if len(mt.config.Args) > 0 {
-			fullCmd += " " + strings.Join(mt.config.Args, " ")
-		}
-		if runtime.GOOS == "windows" {
-			cmd = exec.Command("cmd", "/C", fullCmd)
-		} else {
-			cmd = exec.Command("sh", "-c", fullCmd)
-		}
+		// Shell task: run through the task's shell, chosen and quoted the
+		// way VS Code does (options.shell, else the platform default).
+		inv := buildShellInvocation(mt.config, hostShellEnv())
+		cmd = exec.Command(inv.Path, inv.Args...)
+		rawCmdLine = inv.Raw
 	} else {
 		// Process task: run command directly
 		cmd = exec.Command(mt.config.Command, mt.config.Args...)
@@ -244,6 +252,9 @@ func (r *Runner) startTask(mt *managedTask) {
 
 	// Put process in its own group so we can kill the entire tree
 	setProcGroup(cmd)
+	if rawCmdLine != "" {
+		setRawCmdLine(cmd, rawCmdLine)
+	}
 
 	cmd.Dir = mt.config.Cwd
 
@@ -259,6 +270,7 @@ func (r *Runner) startTask(mt *managedTask) {
 	if err != nil {
 		r.emitLog(mt.config.Label, "stderr", fmt.Sprintf("[taskr] failed to pipe stdout: %v", err))
 		mt.state.SetStatus(config.StatusErrored)
+		r.setOutcome(mt, runID, outcomeFailed)
 		return
 	}
 	// Pipe stderr
@@ -266,6 +278,7 @@ func (r *Runner) startTask(mt *managedTask) {
 	if err != nil {
 		r.emitLog(mt.config.Label, "stderr", fmt.Sprintf("[taskr] failed to pipe stderr: %v", err))
 		mt.state.SetStatus(config.StatusErrored)
+		r.setOutcome(mt, runID, outcomeFailed)
 		return
 	}
 
@@ -276,6 +289,7 @@ func (r *Runner) startTask(mt *managedTask) {
 		if _, statErr := os.Stat(cmd.Dir); statErr != nil {
 			r.emitLog(mt.config.Label, "stderr", fmt.Sprintf("[taskr] working directory does not exist: %s", cmd.Dir))
 			mt.state.SetStatus(config.StatusErrored)
+			r.setOutcome(mt, runID, outcomeFailed)
 			return
 		}
 	}
@@ -283,12 +297,18 @@ func (r *Runner) startTask(mt *managedTask) {
 	if err := cmd.Start(); err != nil {
 		r.emitLog(mt.config.Label, "stderr", fmt.Sprintf("[taskr] failed to start: %v", err))
 		mt.state.SetStatus(config.StatusErrored)
+		r.setOutcome(mt, runID, outcomeFailed)
 		return
 	}
 	startedAt := time.Now()
 	mt.cmd = cmd
 	mt.state.SetStatus(config.StatusRunning)
 	r.emitLog(mt.config.Label, "stdout", fmt.Sprintf("[taskr] started (pid %d)", cmd.Process.Pid))
+	if mt.config.IsBackground && mt.endsRe == nil {
+		// Background task without an endsPattern: ready once started.
+		r.setOutcome(mt, runID, outcomeReady)
+	}
+	label := mt.config.Label
 
 	// Scan stdout and stderr in goroutines
 	var wg sync.WaitGroup
@@ -299,8 +319,8 @@ func (r *Runner) startTask(mt *managedTask) {
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 1MB max line
 		for scanner.Scan() {
 			line := scanner.Text()
-			r.emitLog(mt.config.Label, "stdout", line)
-			r.extractURLs(mt.config.Label, line)
+			r.emitLog(label, "stdout", line)
+			r.onOutputLine(mt, runID, label, line)
 		}
 	}()
 	go func() {
@@ -309,8 +329,8 @@ func (r *Runner) startTask(mt *managedTask) {
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
-			r.emitLog(mt.config.Label, "stderr", line)
-			r.extractURLs(mt.config.Label, line)
+			r.emitLog(label, "stderr", line)
+			r.onOutputLine(mt, runID, label, line)
 		}
 	}()
 
@@ -319,6 +339,18 @@ func (r *Runner) startTask(mt *managedTask) {
 		wg.Wait()
 		err := cmd.Wait()
 		elapsed := time.Since(startedAt)
+
+		if !r.isCurrentRun(mt, runID) {
+			// A newer run (restart) has taken over this task.
+			return
+		}
+		if err != nil && ctx.Err() == nil {
+			r.setOutcome(mt, runID, outcomeFailed)
+		} else if ctx.Err() == nil {
+			// Exited successfully (for docker compose "already running",
+			// the services are up).
+			r.setOutcome(mt, runID, outcomeReady)
+		}
 
 		if err != nil && ctx.Err() == nil {
 			r.emitLog(mt.config.Label, "stderr", fmt.Sprintf("[taskr] exited with error: %v", err))
@@ -340,25 +372,31 @@ func (r *Runner) startTask(mt *managedTask) {
 }
 
 // extractURLs scans a log line for URLs and sends them to the URL channel.
-func (r *Runner) extractURLs(label string, line string) {
+// It reports whether any URL was found.
+func (r *Runner) extractURLs(label string, line string) bool {
 	matches := urlPattern.FindAllString(line, -1)
 	for _, u := range matches {
 		// Clean trailing punctuation
 		u = strings.TrimRight(u, ".,;:!?)")
-		select {
-		case r.urlCh <- CapturedURL{TaskLabel: label, URL: u}:
-		default:
-			// Channel full, drop
+		r.chMu.RLock()
+		if !r.chClosed {
+			select {
+			case r.urlCh <- CapturedURL{TaskLabel: label, URL: u}:
+			default:
+				// Channel full, drop
+			}
 		}
-		// Signal staggered startup that this task has a URL
-		select {
-		case r.urlReady <- label:
-		default:
-		}
+		r.chMu.RUnlock()
 	}
+	return len(matches) > 0
 }
 
 func (r *Runner) emitLog(label, stream, content string) {
+	r.chMu.RLock()
+	defer r.chMu.RUnlock()
+	if r.chClosed {
+		return
+	}
 	select {
 	case r.logCh <- config.LogLine{
 		TaskLabel: label,
@@ -379,8 +417,23 @@ func (r *Runner) Log(label, content string) {
 
 // RestartTask kills and restarts a single task.
 func (r *Runner) RestartTask(label string) {
-	mt, ok := r.tasks[label]
-	if !ok {
+	mt := r.lookup(label)
+	if mt == nil || r.configOf(mt).IsCompound() {
+		return
+	}
+
+	r.depMu.Lock()
+	launched, stoppedEarly := mt.launched, mt.stoppedEarly
+	r.depMu.Unlock()
+	if !launched {
+		// Not started yet. Restarting must not let it jump ahead of its
+		// dependencies (or of its turn in a "sequence"), so only a task the
+		// user stopped before it started is scheduled again.
+		if stoppedEarly {
+			r.reschedule(mt)
+		} else {
+			r.emitLog(label, "stdout", "[taskr] not started yet: it starts when its dependencies are ready")
+		}
 		return
 	}
 
@@ -437,6 +490,10 @@ func (r *Runner) Reload(newConfigs []config.TaskConfig) {
 			if fmt.Sprintf("%+v", mt.config) != fmt.Sprintf("%+v", c) {
 				mt.config = c
 				mt.state.Config = c
+				re := r.compileEndsPattern(c)
+				r.depMu.Lock()
+				mt.endsRe = re
+				r.depMu.Unlock()
 				toRestart = append(toRestart, mt)
 			}
 		} else {
@@ -447,6 +504,7 @@ func (r *Runner) Reload(newConfigs []config.TaskConfig) {
 					Status: config.StatusPending,
 				},
 			}
+			mt.endsRe = r.compileEndsPattern(c)
 			r.tasks[c.Label] = mt
 			r.taskOrder = append(r.taskOrder, c.Label)
 			toStart = append(toStart, mt)
@@ -468,28 +526,107 @@ func (r *Runner) Reload(newConfigs []config.TaskConfig) {
 		}
 		r.mu.Unlock()
 	}
+	if len(toStop) > 0 {
+		// Wake tasks that were waiting on a removed task.
+		r.depMu.Lock()
+		r.broadcastLocked()
+		r.depMu.Unlock()
+	}
 
 	for _, mt := range toRestart {
+		r.depMu.Lock()
+		launched, waiting := mt.launched, mt.scheduled && !mt.stoppedEarly
+		r.depMu.Unlock()
+		if !launched {
+			// Not running yet. If it is waiting on its dependencies, wait
+			// again with the new dependsOn; otherwise whoever requests it
+			// later reads the new config.
+			if waiting {
+				r.reschedule(mt)
+			}
+			continue
+		}
 		r.emitLog(mt.config.Label, "stdout", "[taskr] config changed, restarting...")
 		r.RestartTask(mt.config.Label)
 	}
 	for _, mt := range toStart {
-		r.emitLog(mt.config.Label, "stdout", "[taskr] new task added by config reload, starting...")
-		go r.startTask(mt)
+		if !mt.config.IsCompound() {
+			r.emitLog(mt.config.Label, "stdout", "[taskr] new task added by config reload, starting...")
+		}
+		if r.needsRequest(mt.config.Label) {
+			r.request(mt.config.Label)
+		}
 	}
 }
 
-// RestartAll restarts all tasks.
+// RestartAll stops every task and runs them all again in dependency order.
 func (r *Runner) RestartAll() {
-	for _, label := range r.taskOrder {
-		r.RestartTask(label)
+	r.mu.Lock()
+	labels := append([]string(nil), r.taskOrder...)
+	r.mu.Unlock()
+
+	// Stop everything first, in parallel, so no task restarts against a
+	// dependency that is still on its old run.
+	var wg sync.WaitGroup
+	for _, label := range labels {
+		mt := r.lookup(label)
+		if mt == nil || mt.config.IsCompound() {
+			continue
+		}
+		r.depMu.Lock()
+		launched := mt.launched
+		r.depMu.Unlock()
+		r.emitLog(label, "stdout", "[taskr] restarting...")
+		mt.state.SetStatus(config.StatusRestarting)
+		if !launched {
+			continue
+		}
+		wg.Add(1)
+		go func(mt *managedTask) {
+			defer wg.Done()
+			if mt.config.DockerCompose {
+				r.stopDockerCompose(mt, "down")
+			} else {
+				r.killTask(mt)
+			}
+		}(mt)
 	}
+	wg.Wait()
+
+	// Forget all previous runs and schedules, then start over.
+	r.depMu.Lock()
+	for _, label := range labels {
+		if mt := r.tasks[label]; mt != nil {
+			mt.schedGen++
+			mt.runID++
+			mt.scheduled = false
+			mt.launched = false
+			mt.blocked = false
+			mt.urlSeen = false
+			mt.outcome = outcomePending
+		}
+	}
+	r.broadcastLocked()
+	r.depMu.Unlock()
+
+	time.Sleep(100 * time.Millisecond)
+	r.StartAll()
 }
 
 // StopTask stops a single task.
 func (r *Runner) StopTask(label string) {
-	mt, ok := r.tasks[label]
-	if !ok {
+	mt := r.lookup(label)
+	if mt == nil || r.configOf(mt).IsCompound() {
+		return
+	}
+	r.depMu.Lock()
+	launched := mt.launched
+	r.depMu.Unlock()
+	if !launched {
+		// Still waiting for dependencies: just don't start it.
+		r.unschedule(mt)
+		mt.state.SetStatus(config.StatusStopped)
+		r.emitLog(label, "stdout", "[taskr] stopped before starting (press r to schedule it again)")
 		return
 	}
 	r.emitLog(label, "stdout", "[taskr] stopping...")
@@ -557,8 +694,11 @@ func (r *Runner) Shutdown() {
 			r.killTask(mt)
 		}
 	}
+	r.chMu.Lock()
+	r.chClosed = true
 	close(r.logCh)
 	close(r.urlCh)
+	r.chMu.Unlock()
 }
 
 // resolveComposeCommand returns the compose base command to use for lifecycle

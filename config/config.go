@@ -23,6 +23,7 @@ const (
 	StatusStopped
 	StatusRestarting
 	StatusErrored
+	StatusBlocked // waiting on a dependency that failed
 )
 
 func (s TaskStatus) String() string {
@@ -37,6 +38,8 @@ func (s TaskStatus) String() string {
 		return "restarting"
 	case StatusErrored:
 		return "errored"
+	case StatusBlocked:
+		return "blocked"
 	default:
 		return "unknown"
 	}
@@ -55,6 +58,20 @@ type TaskConfig struct {
 	IsBackground bool
 	Group        string
 
+	// Quoting requested via VS Code's {"value", "quoting"} form for the
+	// command / each arg: "escape", "strong", "weak", or "" for the default.
+	CommandQuoting string
+	ArgQuoting     []string // nil, or same length as Args
+
+	// Shell is the task's options.shell (after task/global/platform merging).
+	// Empty Executable means "use the platform default shell".
+	Shell ShellConfig
+
+	// EndsPattern is the background problem matcher's endsPattern. A
+	// background task counts as ready for its dependents once a line of its
+	// output matches; with no pattern it is ready as soon as it starts.
+	EndsPattern string
+
 	// Watch settings
 	WatchMode       WatchMode
 	WatchEnabled    bool     // Runtime toggle (can be flipped in TUI)
@@ -66,6 +83,21 @@ type TaskConfig struct {
 
 	// Display settings
 	HideLogs bool // Hide log output in TUI (task still runs)
+}
+
+// ShellConfig mirrors VS Code's options.shell.
+type ShellConfig struct {
+	Executable string
+	// Args is nil when not given. When Executable is also given, Args
+	// replaces the default shell args (e.g. -c, -Command, /d /c);
+	// otherwise the defaults are appended after Args.
+	Args []string
+}
+
+// IsCompound reports whether the task only groups its dependsOn tasks and
+// has no command of its own.
+func (t TaskConfig) IsCompound() bool {
+	return t.Command == "" && len(t.DependsOn) > 0
 }
 
 // LogLine is a single log entry emitted by a running task.
